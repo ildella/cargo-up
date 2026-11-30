@@ -1,6 +1,6 @@
 ---
 name: cargo-up
-description: Use when checking whether a Rust project's dependencies have newer versions, or before bumping one with `cargo up`. Read-only reporter: what is behind, to which version, whether the bump actually resolves, and what requirement to write. Never edits files.
+description: Use when checking whether a Rust project's dependencies have newer versions, or before bumping one with `cargo up`. Read-only reporter — what is behind, to which version, whether the bump actually resolves, and what requirement to write. Never edits files.
 ---
 
 `cargo up` reports, it never edits. Run it in the directory holding `Cargo.toml`
