@@ -38,6 +38,15 @@ install -m 755 cargo-up ~/.local/bin/cargo-up
 Needs `python3` (3.11+) and a Rust toolchain. Single file, standard library only, no
 dependencies. Works from any directory inside a Cargo project.
 
+## Agent skill
+
+```
+npx skills add https://github.com/ildella/cargo-up/tree/master/skills -g -y
+```
+
+A short skill in `skills/cargo-up/` tells an agent what the tool is for and to read
+`--help` and `--docs` instead of guessing.
+
 ## Usage
 
 ```
