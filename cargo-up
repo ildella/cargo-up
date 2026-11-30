@@ -16,15 +16,18 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CACHE_TTL = 6 * 3600
 INDEX_ROOT = "https://index.crates.io"
 USER_AGENT = f"cargo-up/{VERSION}"
@@ -144,9 +147,13 @@ def suggestion(version: str, exact: bool, caret: bool, reqs: list[str]) -> str:
 # ---------------------------------------------------------------- cache
 
 
-def cache_path() -> Path:
+def cache_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    return Path(base) / "cargo-up" / "index.json"
+    return Path(base) / "cargo-up"
+
+
+def cache_path() -> Path:
+    return cache_dir() / "index.json"
 
 
 def load_cache() -> dict:
@@ -526,6 +533,131 @@ def pick_line(manifest_path: str, key: str, decl: dict) -> int | None:
     return candidates[0][0]
 
 
+# ---------------------------------------------------------------- verifica
+
+
+def build_shadow(meta: dict, local: list[dict], root: str) -> tuple[Path, dict[str, Path]]:
+    """Copia minima del progetto: manifest, lock, sorgenti dei target, build script.
+
+    Serve a provare cosa succede DOPO aver scritto il nuovo requisito. Niente
+    target/, niente binaries/: cargo per risolvere ha bisogno solo di questo.
+    """
+    base = cache_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    shadow = Path(tempfile.mkdtemp(prefix="shadow-", dir=base))
+    real_to_shadow: dict[str, Path] = {}
+
+    def put(src: Path, dst: Path) -> None:
+        if not src.is_file():
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    root_manifest = Path(root) / "Cargo.toml"
+    put(root_manifest, shadow / "Cargo.toml")
+    put(Path(root) / "Cargo.lock", shadow / "Cargo.lock")
+    for cfg in (".cargo/config.toml", ".cargo/config"):
+        put(Path(root) / cfg, shadow / cfg)
+
+    for pkg in local:
+        manifest = Path(pkg["manifest_path"])
+        pkg_dir = manifest.parent
+        rel_dir = os.path.relpath(pkg_dir, root)
+        if rel_dir.startswith(".."):
+            continue
+        target_dir = shadow / rel_dir if rel_dir != "." else shadow
+        dst_manifest = target_dir / "Cargo.toml"
+        put(manifest, dst_manifest)
+        real_to_shadow[str(manifest)] = dst_manifest
+        for cfg in (".cargo/config.toml", ".cargo/config"):
+            put(pkg_dir / cfg, target_dir / cfg)
+
+        for target in pkg.get("targets", []):
+            src = target.get("src_path")
+            if not src:
+                continue
+            rel_src = os.path.relpath(src, root)
+            if rel_src.startswith(".."):
+                continue
+            put(Path(src), shadow / rel_src)
+
+        try:
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - il manifest e' gia' stato letto da cargo
+            data = {}
+        build = (data.get("package") or {}).get("build")
+        candidates = [build] if isinstance(build, str) else ([] if build is False else ["build.rs"])
+        for candidate in candidates:
+            put(pkg_dir / candidate, target_dir / candidate)
+
+    return shadow, real_to_shadow
+
+
+def rewrite_req(text: str, key: str, new_req: str) -> tuple[str, int]:
+    """Riscrive il requisito di `key` in un Cargo.toml. Ritorna (testo, quante volte)."""
+    k = re.escape(key)
+    count = 0
+
+    def keep_quote(match: re.Match) -> str:
+        return f"{match.group(1)}{match.group(2)}{new_req}{match.group(2)}"
+
+    text, hits = re.subn(
+        rf"^(\s*(?:{k}|\"{k}\"|'{k}')\s*=\s*)([\"'])[^\"']*\2",
+        keep_quote,
+        text,
+        flags=re.M,
+    )
+    count += hits
+    text, hits = re.subn(
+        rf"^(\s*(?:{k}|\"{k}\"|'{k}')\s*=\s*\{{[^}}\n]*?version\s*=\s*)([\"'])[^\"']*\2",
+        keep_quote,
+        text,
+        flags=re.M,
+    )
+    count += hits
+
+    lines = text.splitlines(keepends=True)
+    section = ""
+    inside = False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped.strip("[]").strip()
+            tail = section.split(".")[-1].strip("\"'")
+            inside = tail == key
+            continue
+        if inside:
+            match = re.match(r"^(\s*version\s*=\s*)([\"'])[^\"']*\2", line)
+            if match:
+                lines[index] = f"{match.group(1)}{match.group(2)}{new_req}{match.group(2)}\n"
+                count += 1
+                inside = False
+    return "".join(lines), count
+
+
+def resolve_in_shadow(shadow: Path, pristine: dict[Path, str], edits: list[tuple[Path, str, str]],
+                      debug: bool) -> dict:
+    """Rimette i manifest puliti, applica gli edit, chiede a cargo se risolve."""
+    for path, original in pristine.items():
+        path.write_text(original, encoding="utf-8")
+    for path, key, new_req in edits:
+        text = path.read_text(encoding="utf-8")
+        new_text, hits = rewrite_req(text, key, new_req)
+        if hits == 0:
+            return {"verdict": "noedit", "raw": f"non ho saputo riscrivere {key} in {path.name}", "hits": 0}
+        path.write_text(new_text, encoding="utf-8")
+
+    try:
+        cp = run_cargo(["update", "--dry-run"], str(shadow), 300, debug)
+    except subprocess.TimeoutExpired:
+        return {"verdict": "timeout", "raw": "cargo update --dry-run oltre 300s nel workspace ombra"}
+    if cp.returncode == 0:
+        return {"verdict": "ok", "raw": "", "hits": len(edits)}
+    raw = ((cp.stderr or "") + "\n" + (cp.stdout or "")).strip()
+    raw = re.sub(r"\s*\([^()]*" + re.escape(shadow.name) + r"[^()]*\)", "", raw)
+    return {"verdict": "blocked", "raw": raw, "hits": len(edits)}
+
+
 # ---------------------------------------------------------------- rustc
 
 
@@ -565,15 +697,19 @@ COME DECIDE (nessuna euristica)
      di Cargo.toml o Cargo.lock, quindi niente sorprese con [target.*], rename,
      workspace e path dependency.
   2. "latest" dall'indice sparse di crates.io (index.crates.io), in parallelo.
-  3. Per ogni crate indietro l'oracolo è cargo stesso:
+  3. Primo passaggio, sul progetto vero, senza toccare niente:
         cargo update -p <crate>@<lock> --precise <latest> --dry-run
-     Tre risposte, tre azioni:
         passa                                 -> basta il lock: `cargo update -p X`
-        il requisito del manifest lo esclude  -> scrivi "x.y" in quel Cargo.toml
-        un altro pacchetto blocca il grafo    -> `bloccato`, con la catena di cargo
-  Nessuna copia del progetto e nessun manifest temporaneo: --dry-run non scrive
-  il lock. Se il probe non è possibile (--no-probe, rete assente) l'azione è
-  marcata con "?" e "da verificare".
+        il requisito del manifest lo esclude  -> serve cambiare il requisito
+        un altro pacchetto blocca il grafo    -> bloccato, con la catena di cargo
+  4. Secondo passaggio, la verifica vera (vedi sotto): il requisito suggerito
+     viene scritto in un workspace ombra e cargo risolve lì.
+
+  ATTENZIONE, è il punto in cui è facile mentirsi: il passo 3 si ferma al tetto del
+  requisito. Se il manifest dice "~2.12" e la latest è 2.13.0, cargo risponde
+  "candidate versions found which didn't match" e non arriva MAI al grafo. Quindi la
+  riga `scrivi` non significa "si può": significa solo "il requisito è vecchio".
+  Solo il passo 4 misura il grafo. Per questo la verifica è attiva di default.
 
 COSA CONSIDERA "LATEST"
   · Solo stabili: le prerelease (2.13.0-rc.1, 3.0.0-alpha.3) sono escluse di
@@ -610,6 +746,21 @@ OPERATORI: COSA PERMETTE DAVVERO UN REQUISITO
   "x.y" nudo, che il minor lo ferma già — la tilde lì sarebbe solo rumore.
   --caret forza "x.y" ovunque, --exact "=x.y.z" (vince su tutto).
 
+VERIFICA (workspace ombra, attiva di default)
+  Per ogni riga che richiede un cambio di requisito, cargo up costruisce una copia
+  minima del progetto in ~/.cache/cargo-up/shadow-*/: i Cargo.toml, il Cargo.lock,
+  le sorgenti dei target e i build script (niente target/, niente binari), poi
+  riscrive il requisito suggerito e lancia `cargo update --dry-run`. La copia viene
+  cancellata subito dopo; il progetto vero non viene mai toccato.
+  Esiti: `✓ risolve` (il grafo accetta), `non risolve` (con la catena di cargo),
+  `timeout`, `non ho saputo riscrivere` (forma di manifest non riconosciuta).
+  Alla fine prova anche TUTTE le modifiche insieme: le crate accoppiate (per
+  esempio tauri + tauri-build + tauri-plugin) possono passare una per una e
+  rompersi insieme, o viceversa. Quando i due esiti divergono vince quello
+  insieme, perché è quello che farai davvero.
+  Costo: circa 1s per crate. --no-verify la salta; --no-probe salta tutto e
+  lascia solo la tabella.
+
 I PIN
   Un requisito che inizia con "=" è un pin deliberato: cargo up lo segnala come
   `pin` e non propone nulla. Se il pin è indietro, la decisione è tua.
@@ -622,6 +773,8 @@ COSA NON FA
   · Il suggerimento ferma il minor: "~x.y" da 1.0 in su, "x.y" per le 0.x (dove il
     caret lo ferma già). Un pin "=" resta "=x.y.z" e non viene proposto.
   · Non è un `cargo update`: il lock non lo aggiorna lui.
+  · Non guarda il grafo per le righe `cargo update`: lì basta il lock, nessun
+    requisito da cambiare, quindi non c'è niente da verificare.
 
 CACHE E RETE
   ~/.cache/cargo-up/index.json (rispetta XDG_CACHE_HOME), TTL 6h.
@@ -676,6 +829,11 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--refresh", action="store_true", help="ignora la cache dell'indice")
     parser.add_argument("--exact", action="store_true", help="suggerisce =X.Y.Z invece di X.Y")
+    parser.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="salta la prova nel workspace ombra (più veloce, ma 'scrivi' resta non verificato)",
+    )
     parser.add_argument(
         "--caret",
         action="store_true",
@@ -817,6 +975,80 @@ def main(argv: list[str]) -> int:
             )
             row["note"] = "da verificare"
 
+    # ---------------- verifica reale (workspace ombra)
+    verify = not args.no_verify and not args.no_probe
+    verification: dict[str, dict] = {}
+    combined: dict | None = None
+    if verify:
+        # solo le righe che richiedono un cambio di requisito: per `cargo update`
+        # basta il lock e riscrivere il manifest sarebbe un consiglio sbagliato.
+        to_check = [
+            row
+            for row in rows
+            if row["behind"]
+            and row["latest"]
+            and not row["pinned"]
+            and not row["msrv"]
+            and row["action"] in ("scrivi", "bloccato")
+        ]
+        if to_check:
+            shadow: Path | None = None
+            real_to_shadow: dict[str, Path] = {}
+            try:
+                shadow, real_to_shadow = build_shadow(meta, local, root)
+            except Exception as exc:  # noqa: BLE001 - verifica best effort
+                print(
+                    yellow(f"  verifica saltata: non ho potuto copiare il progetto ({exc})"),
+                    file=sys.stderr,
+                )
+            if shadow is not None:
+                try:
+                    pristine = {
+                        path: path.read_text(encoding="utf-8")
+                        for path in set(real_to_shadow.values())
+                    }
+                    progress = sys.stderr.isatty() and not args.debug
+                    all_edits: list[tuple[Path, str, str]] = []
+                    for index, row in enumerate(to_check, 1):
+                        if progress:
+                            sys.stderr.write(
+                                dim(f"  verifico {index}/{len(to_check)} {row['name']}…\r")
+                            )
+                            sys.stderr.flush()
+                        suggested = suggestion(
+                            row["latest"], args.exact, args.caret, row["reqs"]
+                        )
+                        edits: list[tuple[Path, str, str]] = []
+                        for key, decls in row["decls_by_key"].items():
+                            for decl in decls:
+                                shadow_path = real_to_shadow.get(str(decl["manifest"]))
+                                if shadow_path is None:
+                                    continue
+                                edit = (shadow_path, key, suggested)
+                                if edit not in edits:
+                                    edits.append(edit)
+                        if not edits:
+                            continue
+                        result = resolve_in_shadow(shadow, pristine, edits, args.debug)
+                        verification[row["name"]] = result
+                        if result["verdict"] == "ok":
+                            row["action"] = "scrivi"
+                            row["verified"] = "ok"
+                        elif result["verdict"] == "blocked":
+                            row["action"] = "bloccato"
+                            row["probe"] = {"verdict": "graph", "raw": result["raw"]}
+                            row["verified"] = "blocked"
+                        for edit in edits:
+                            if edit not in all_edits:
+                                all_edits.append(edit)
+                    if progress:
+                        sys.stderr.write(" " * 60 + "\r")
+                        sys.stderr.flush()
+                    if all_edits and len(verification) > 1:
+                        combined = resolve_in_shadow(shadow, pristine, all_edits, args.debug)
+                finally:
+                    shutil.rmtree(shadow, ignore_errors=True)
+
     # ---------------- grafo per i suggerimenti incrociati
     packages = {pkg["id"]: pkg for pkg in meta["packages"]}
     nodes = {node["id"]: node for node in (meta.get("resolve") or {}).get("nodes", [])}
@@ -907,7 +1139,10 @@ def main(argv: list[str]) -> int:
         elif row["action"] == "cargo update?":
             action = yellow(f"cargo update -p {row['name']}?")
         elif row["action"] == "scrivi":
-            action = green(f'scrivi "{suggested}"')
+            mark = ""
+            if row.get("verified") == "ok":
+                mark = green(" ✓")
+            action = green(f'scrivi "{suggested}"') + mark
         elif row["action"] == "scrivi?":
             action = yellow(f'scrivi "{suggested}"?')
         elif row["action"] == "bloccato":
@@ -928,6 +1163,59 @@ def main(argv: list[str]) -> int:
             f"{row['kind']:<{widths['kind']}}  {action}"
             + (f"   {dim(row['note'])}" if row["note"] else "")
         )
+
+    scrivi_rows = [row for row in shown if row["action"] in ("scrivi", "scrivi?")]
+    if scrivi_rows and not verify:
+        print()
+        print(
+            dim(
+                "  scrivi = il requisito esclude la latest. Il grafo NON è stato provato:"
+                " la sezione verifica lo prova."
+            )
+        )
+
+    if verification or combined:
+        print()
+        print(
+            bold("verifica")
+            + dim("  (workspace ombra: scrivo il requisito suggerito e chiedo a cargo)")
+        )
+        labels = [row["name"] for row in shown if row["name"] in verification]
+        width = max([len(name) for name in labels] + [len("tutto insieme")])
+        for row in shown:
+            result = verification.get(row["name"])
+            if not result:
+                continue
+            if result["verdict"] == "ok":
+                print(f"  {row['name']:<{width}}  {green('✓ risolve')}")
+                continue
+            if result["verdict"] == "noedit":
+                print(f"  {row['name']:<{width}}  {red('⛔ ' + result['raw'])}")
+                continue
+            label = {"blocked": "non risolve", "timeout": "timeout"}.get(
+                result["verdict"], result["verdict"]
+            )
+            print(f"  {row['name']:<{width}}  {red('⛔ ' + label)}")
+            for line in summarize(result["raw"])[:4]:
+                print(f"  {'':<{width}}  {dim(line)}")
+        if combined:
+            print()
+            label = f"tutto insieme ({len(verification)})"
+            if combined["verdict"] == "ok":
+                print(f"  {label:<{width}}  {green('✓ risolve')}")
+            else:
+                text = {"blocked": "non risolve", "timeout": "timeout"}.get(
+                    combined["verdict"], combined["verdict"]
+                )
+                print(f"  {label:<{width}}  {red('⛔ ' + text)}")
+                for line in summarize(combined["raw"])[:5]:
+                    print(f"  {'':<{width}}  {dim(line)}")
+                print(
+                    dim(
+                        "      per-crate e insieme possono divergere: le crate accoppiate"
+                        " passano solo se si alzano tutte."
+                    )
+                )
 
     detail_rows = [
         row
@@ -1028,9 +1316,10 @@ def main(argv: list[str]) -> int:
                     print(f"      {where:<46} {dim(','.join(tags))}")
 
         if row["action"] == "bloccato" and row["probe"]:
-            print(red("    ⛔ cargo non riesce a risolvere, parole sue:"))
-            for line in summarize(row["probe"]["raw"]):
-                print(f"      {dim(line)}")
+            if not verify:
+                print(red("    ⛔ cargo non riesce a risolvere, parole sue:"))
+                for line in summarize(row["probe"]["raw"]):
+                    print(f"      {dim(line)}")
             conflict = conflict_package(row["probe"]["raw"])
             if conflict:
                 others = also_behind(conflict, row["name"])
