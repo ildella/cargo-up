@@ -1,0 +1,1078 @@
+#!/usr/bin/env python3
+"""cargo up — read-only: quali dipendenze dirette possono salire, a che versione,
+e cosa scrivere esattamente per farlo.
+
+Non scrive niente: ne' Cargo.toml, ne' Cargo.lock, ne' altra roba nel progetto.
+Legge `cargo metadata`, l'indice sparse di crates.io, e usa cargo stesso come
+oracolo con `cargo update --dry-run`.
+
+Fuori dal progetto scrive solo la cache dell'indice in ~/.cache/cargo-up/.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import NoReturn
+
+VERSION = "1.0.0"
+CACHE_TTL = 6 * 3600
+INDEX_ROOT = "https://index.crates.io"
+USER_AGENT = f"cargo-up/{VERSION}"
+
+# ---------------------------------------------------------------- output
+
+
+def _color_enabled() -> bool:
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"):
+        return True
+    return sys.stdout.isatty()
+
+
+_COLOR = _color_enabled()
+
+
+def _c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _COLOR else text
+
+
+def dim(t: str) -> str:
+    return _c("2", t)
+
+
+def bold(t: str) -> str:
+    return _c("1", t)
+
+
+def red(t: str) -> str:
+    return _c("31", t)
+
+
+def green(t: str) -> str:
+    return _c("32", t)
+
+
+def yellow(t: str) -> str:
+    return _c("33", t)
+
+
+def cyan(t: str) -> str:
+    return _c("36", t)
+
+
+def die(msg: str, code: int = 2) -> NoReturn:
+    print(red("cargo-up: ") + msg, file=sys.stderr)
+    raise SystemExit(code)
+
+
+# ---------------------------------------------------------------- semver
+
+
+def ver_tuple(v: str) -> tuple[int, int, int]:
+    core = v.split("+", 1)[0].split("-", 1)[0]
+    out: list[int] = []
+    for part in core.split(".")[:3]:
+        out.append(int(part) if part.isdigit() else 0)
+    while len(out) < 3:
+        out.append(0)
+    return (out[0], out[1], out[2])
+
+
+def is_prerelease(v: str) -> bool:
+    return "-" in v.split("+", 1)[0]
+
+
+def bump_kind(locked: str, latest: str) -> str:
+    """Classifica il salto secondo le regole di compatibilita' di cargo."""
+    a, b = ver_tuple(locked), ver_tuple(latest)
+    if a == b:
+        return "="
+    if b[0] != a[0]:
+        return "major!"
+    if b[1] != a[1]:
+        return "0.x!" if a[0] == 0 else "minor"
+    if b[2] != a[2]:
+        return "0.0.x!" if a[:2] == (0, 0) else "patch"
+    return "="
+
+
+def is_breaking(kind: str) -> bool:
+    return kind.endswith("!")
+
+
+def caret_req(version: str) -> str:
+    """Il requisito minimo che scriveresti a mano: 2.13.0 -> 2.13, 0.11.1 -> 0.11."""
+    major, minor, patch = ver_tuple(version)
+    if major > 0:
+        return f"{major}.{minor}"
+    if minor > 0:
+        return f"0.{minor}"
+    return f"0.0.{patch}"
+
+
+def operator_allows(locked: str, latest: str, reqs: list[str]) -> bool:
+    """Senza probe: il requisito scritto (caret, tilde, bare) lascerebbe passare latest?"""
+    a, b = ver_tuple(locked), ver_tuple(latest)
+    if reqs and all(req.startswith("~") for req in reqs):
+        if all("." in req[1:] for req in reqs):
+            return a[:2] == b[:2]  # ~2.7 significa >=2.7.0 <2.8.0
+        return a[0] == b[0]
+    return not is_breaking(bump_kind(locked, latest))
+
+
+def suggestion(version: str, exact: bool, caret: bool, reqs: list[str]) -> str:
+    """1.x+: ~x.y ferma il minor. 0.x: x.y lo ferma gia', niente tilde inutile."""
+    if exact or all(req.startswith("=") for req in reqs):
+        return f"={version}"
+    major = ver_tuple(version)[0]
+    if caret or major == 0:
+        return caret_req(version)
+    return f"~{caret_req(version)}"
+
+
+# ---------------------------------------------------------------- cache
+
+
+def cache_path() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return Path(base) / "cargo-up" / "index.json"
+
+
+def load_cache() -> dict:
+    path = cache_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("version") == 1 and isinstance(data.get("crates"), dict):
+            return data
+    except FileNotFoundError:
+        pass
+    except Exception as exc:  # noqa: BLE001 - cache corrotta: la ricreiamo
+        print(dim(f"  cache illeggibile ({exc}), la ricreo"), file=sys.stderr)
+    return {"version": 1, "crates": {}}
+
+
+def save_cache(data: dict) -> None:
+    path = cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(path)
+    except Exception as exc:  # noqa: BLE001 - cache non critica
+        print(dim(f"  (cache non salvata: {exc})"), file=sys.stderr)
+
+
+# ---------------------------------------------------------------- indice
+
+
+def index_url(name: str) -> str:
+    n = name.lower()
+    if len(n) == 1:
+        return f"{INDEX_ROOT}/1/{n}"
+    if len(n) == 2:
+        return f"{INDEX_ROOT}/2/{n}"
+    if len(n) == 3:
+        return f"{INDEX_ROOT}/3/{n[0]}/{n}"
+    return f"{INDEX_ROOT}/{n[:2]}/{n[2:4]}/{n}"
+
+
+def fetch_crate(name: str, timeout: float = 20.0) -> dict:
+    url = index_url(name)
+    last_error = "?"
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", "replace")
+            rows = [json.loads(line) for line in body.splitlines() if line.strip()]
+            stable = [
+                row
+                for row in rows
+                if not row.get("yanked") and not is_prerelease(row["vers"])
+            ]
+            if not stable:
+                return {"error": "nessuna versione stabile pubblicata"}
+            stable.sort(key=lambda row: ver_tuple(row["vers"]))
+            top = stable[-1]
+            return {"latest": top["vers"], "rust_version": top.get("rust_version")}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return {"error": "crate non presente su crates.io"}
+            last_error = f"HTTP {exc.code}"
+        except Exception as exc:  # noqa: BLE001 - rete: ritentiamo
+            last_error = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.4 * (attempt + 1))
+    return {"error": f"indice non raggiungibile ({last_error})"}
+
+
+def latest_versions(
+    names: list[str], refresh: bool, offline: bool
+) -> tuple[dict[str, dict], int | None]:
+    """Ritorna {name: {latest, rust_version, at}} e l'eta' minima della cache usata."""
+    cache = load_cache()
+    now = time.time()
+    result: dict[str, dict] = {}
+    todo: list[str] = []
+    oldest_used: float | None = None
+
+    for name in names:
+        entry = cache["crates"].get(name)
+        fresh = entry and now - entry.get("at", 0) < CACHE_TTL
+        if fresh and not refresh:
+            result[name] = dict(entry)
+            at = entry.get("at", 0)
+            oldest_used = at if oldest_used is None else min(oldest_used, at)
+        elif offline:
+            if entry:
+                result[name] = dict(entry, stale_seconds=int(now - entry.get("at", 0)))
+                at = entry.get("at", 0)
+                oldest_used = at if oldest_used is None else min(oldest_used, at)
+            else:
+                result[name] = {"error": "offline e non in cache"}
+        else:
+            todo.append(name)
+
+    if todo:
+        workers = min(12, max(1, len(todo)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(fetch_crate, name): name for name in todo}
+            for future in concurrent.futures.as_completed(futures):
+                name = futures[future]
+                try:
+                    data = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    data = {"error": f"{type(exc).__name__}: {exc}"}
+
+                if "latest" in data:
+                    data["at"] = now
+                    cache["crates"][name] = data
+                    result[name] = dict(data)
+                    oldest_used = now if oldest_used is None else min(oldest_used, now)
+                else:
+                    stale = cache["crates"].get(name)
+                    if stale and "latest" in stale:
+                        result[name] = dict(
+                            stale, stale_seconds=int(now - stale.get("at", 0))
+                        )
+                        at = stale.get("at", 0)
+                        oldest_used = at if oldest_used is None else min(oldest_used, at)
+                    else:
+                        result[name] = dict(data)
+        save_cache(cache)
+
+    age = None if oldest_used is None else int(now - oldest_used)
+    return result, age
+
+
+# ---------------------------------------------------------------- cargo
+
+
+def run_cargo(args: list[str], cwd: str, timeout: float, debug: bool) -> subprocess.CompletedProcess:
+    if debug:
+        print(dim(f"$ (cd {cwd} && cargo {' '.join(args)})"), file=sys.stderr)
+    try:
+        cp = subprocess.run(
+            ["cargo", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout
+        )
+    except FileNotFoundError:
+        die(
+            "`cargo` non trovato nel PATH.\n"
+            "  Installa rustup (https://rustup.rs) oppure aggiungi ~/.cargo/bin al PATH."
+        )
+    if debug:
+        print(dim(f"  -> exit {cp.returncode}"), file=sys.stderr)
+    return cp
+
+
+def nearby_manifests(start: str, limit: int = 5) -> list[str]:
+    """Cargo.toml a uno o due livelli sotto la cwd: per dire 'forse cercavi tauri/'."""
+    found: list[str] = []
+    skip = {"node_modules", "target", ".git", "build", "dist", ".venv", "venv"}
+    try:
+        for entry in os.scandir(start):
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name in skip:
+                continue
+            if os.path.isfile(os.path.join(entry.path, "Cargo.toml")):
+                found.append(os.path.join(entry.name, "Cargo.toml"))
+            if len(found) >= limit:
+                return found
+            try:
+                for sub in os.scandir(entry.path):
+                    if not sub.is_dir() or sub.name.startswith(".") or sub.name in skip:
+                        continue
+                    if os.path.isfile(os.path.join(sub.path, "Cargo.toml")):
+                        found.append(os.path.join(entry.name, sub.name, "Cargo.toml"))
+                        if len(found) >= limit:
+                            return found
+            except OSError:
+                continue
+    except OSError:
+        return found
+    return found
+
+
+def load_metadata(debug: bool) -> dict:
+    try:
+        cp = run_cargo(["metadata", "--format-version", "1"], os.getcwd(), 300, debug)
+    except subprocess.TimeoutExpired:
+        die("`cargo metadata` non ha risposto entro 300s (lock del package cache bloccato?).")
+    if cp.returncode != 0:
+        err = (cp.stderr or cp.stdout).strip()
+        print(err, file=sys.stderr)
+        if "could not find `Cargo.toml`" in err:
+            hint = ""
+            candidates = nearby_manifests(os.getcwd())
+            if candidates:
+                hint = (
+                    "\n  Qui sotto ne ho visti alcuni:\n"
+                    + "".join(f"    {path}\n" for path in candidates)
+                    + "  Lancia `cargo up` dentro quello che ti interessa."
+                )
+            die(
+                "qui non c'e' nessun progetto Rust (nessun Cargo.toml qui o nei parent)."
+                + hint
+            )
+        die(
+            "`cargo metadata` e' fallito: Cargo.toml o Cargo.lock non sono validi/coerenti.\n"
+            "  L'errore vero e' qui sopra. `cargo check` fa la stessa diagnosi, con piu' contesto."
+        )
+    try:
+        return json.loads(cp.stdout)
+    except json.JSONDecodeError as exc:
+        die(f"l'output di `cargo metadata` non e' JSON valido ({exc}).")
+
+
+def collect(meta: dict) -> tuple[list[dict], dict[str, dict]]:
+    """Dipendenze dirette di tutti i package locali, indicizzate per nome crate."""
+    packages = {pkg["id"]: pkg for pkg in meta["packages"]}
+    local = sorted(
+        (pkg for pkg in meta["packages"] if not pkg.get("source")),
+        key=lambda pkg: (pkg["manifest_path"], pkg["name"]),
+    )
+    nodes = {node["id"]: node for node in (meta.get("resolve") or {}).get("nodes", [])}
+    by_name: dict[str, list[dict]] = {}
+    for pkg in meta["packages"]:
+        by_name.setdefault(pkg["name"], []).append(pkg)
+
+    deps: dict[str, dict] = {}
+    for pkg in local:
+        resolved: dict[str, list[dict]] = {}
+        for edge in nodes.get(pkg["id"], {}).get("deps", []):
+            target = packages.get(edge["pkg"])
+            if target:
+                resolved.setdefault(target["name"], []).append(target)
+
+        for dep in pkg["dependencies"]:
+            source = dep.get("source") or ""
+            if not source.startswith("registry"):
+                continue  # path, git, workspace: non c'e' niente da chiedere all'indice
+
+            name = dep["name"]
+            candidates = resolved.get(name)
+            if not candidates:
+                candidates = by_name.get(name, [])
+                if len(candidates) != 1:
+                    continue
+            entry = deps.setdefault(
+                name,
+                {"name": name, "decls": {}, "locked": {}},
+            )
+            for candidate in candidates:
+                entry["locked"][candidate["version"]] = candidate
+            key = dep.get("rename") or name
+            entry["decls"].setdefault(key, []).append(
+                {
+                    "req": dep["req"],
+                    "manifest": pkg["manifest_path"],
+                    "kind": dep.get("kind") or "normal",
+                    "target": dep.get("target"),
+                    "optional": bool(dep.get("optional")),
+                }
+            )
+    return local, deps
+
+
+def target_label(cfg: str) -> str:
+    oses = re.findall(r'target_os\s*=\s*"([^"]+)"', cfg)
+    if oses:
+        return ",".join(sorted(set(oses)))
+    names = []
+    for token in ("windows", "macos", "linux", "android", "ios", "freebsd"):
+        if re.search(rf'\b{token}\b', cfg):
+            names.append(token)
+    if names:
+        return ",".join(names)
+    return "cfg"
+
+
+def reachable(node_id: str, children: dict[str, list[str]]) -> set[str]:
+    seen: set[str] = set()
+    stack = [node_id]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        stack.extend(children.get(current, []))
+    return seen
+
+
+# ---------------------------------------------------------------- probe
+
+
+def probe(name: str, locked: str, latest: str, root: str, debug: bool, offline: bool) -> dict:
+    spec = f"{name}@{locked}"
+    args = ["update", "-p", spec, "--precise", latest, "--dry-run"]
+    if offline:
+        args.append("--offline")
+    try:
+        cp = run_cargo(args, root, 180, debug)
+    except subprocess.TimeoutExpired:
+        return {
+            "verdict": "timeout",
+            "raw": f"cargo update -p {spec} --precise {latest} --dry-run non ha finito in 180s",
+        }
+
+    raw = ((cp.stderr or "") + "\n" + (cp.stdout or "")).strip()
+    if cp.returncode == 0:
+        return {"verdict": "lock", "raw": raw}
+
+    if re.search(rf"for the requirement\s+`{re.escape(name)}(\s|`)", raw):
+        return {"verdict": "manifest", "raw": raw}
+    if re.search(r"failed to select a version for|failed to select a version for the requirement", raw):
+        return {"verdict": "graph", "raw": raw}
+    return {"verdict": "error", "raw": raw}
+
+
+GRAPH_NOISE = (
+    "Updating crates.io index",
+    "Blocking waiting for file lock",
+    "warning: not updating lockfile",
+    "note: pass `--verbose`",
+    "Locking ",
+    "which could resolve this conflict",
+    "path dependency",
+    "location searched",
+    "candidate versions found which didn't match",
+)
+
+
+def summarize(raw: str) -> list[str]:
+    keep: list[str] = []
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or any(noise in text for noise in GRAPH_NOISE):
+            continue
+        if text.startswith("... "):
+            text = "    " + text
+        keep.append(text)
+    return keep[:10]
+
+
+def conflict_package(raw: str) -> str | None:
+    match = re.search(r"failed to select a version for `([^`]+)`", raw)
+    return match.group(1) if match else None
+
+
+# ---------------------------------------------------------------- manifest
+
+
+def find_key_lines(manifest_path: str, key: str) -> list[tuple[int, str]]:
+    try:
+        lines = Path(manifest_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    found: list[tuple[int, str]] = []
+    section = ""
+    key_re = re.compile(
+        rf"""^\s*(?:{re.escape(key)}|"{re.escape(key)}"|'{re.escape(key)}')\s*="""
+    )
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped.strip("[]").strip()
+            tail = section.split(".")[-1].strip("\"'")
+            if tail == key:
+                found.append((number, section))
+            continue
+        if key_re.match(line):
+            found.append((number, section))
+    return found
+
+
+def pick_line(manifest_path: str, key: str, decl: dict) -> int | None:
+    candidates = find_key_lines(manifest_path, key)
+    if not candidates:
+        return None
+    want_kind = decl["kind"]
+    want_target = "target" if decl.get("target") else None
+    for number, section in candidates:
+        if want_kind in section and (want_target is None or section.startswith("target")):
+            return number
+    for number, section in candidates:
+        if want_kind in section:
+            return number
+    return candidates[0][0]
+
+
+# ---------------------------------------------------------------- rustc
+
+
+def local_rustc() -> tuple[int, int, int] | None:
+    try:
+        cp = subprocess.run(["rustc", "--version"], capture_output=True, text=True, timeout=20)
+    except Exception:  # noqa: BLE001
+        return None
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", cp.stdout or "")
+    return tuple(int(x) for x in match.groups()) if match else None
+
+
+# ---------------------------------------------------------------- report
+
+
+def human_age(seconds: int | None) -> str:
+    if seconds is None:
+        return "?"
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 5400:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h"
+
+
+DOCS = """\
+cargo up — come funziona, cosa sceglie, cosa non fa
+
+PERCHÉ ESISTE
+  `cargo update` da solo non risponde a due domande: "cosa posso alzare?" e,
+  quando risponde "Locking 0 packages", "perché no?". cargo up risponde a
+  entrambe, e ti lascia le modifiche da fare a mano.
+
+COME DECIDE (nessuna euristica)
+  1. `cargo metadata --format-version 1`, una sola chiamata: requisiti dichiarati
+     in ogni manifest locale + versione risolta nel lock. Niente parsing a mano
+     di Cargo.toml o Cargo.lock, quindi niente sorprese con [target.*], rename,
+     workspace e path dependency.
+  2. "latest" dall'indice sparse di crates.io (index.crates.io), in parallelo.
+  3. Per ogni crate indietro l'oracolo è cargo stesso:
+        cargo update -p <crate>@<lock> --precise <latest> --dry-run
+     Tre risposte, tre azioni:
+        passa                                 -> basta il lock: `cargo update -p X`
+        il requisito del manifest lo esclude  -> scrivi "x.y" in quel Cargo.toml
+        un altro pacchetto blocca il grafo    -> `bloccato`, con la catena di cargo
+  Nessuna copia del progetto e nessun manifest temporaneo: --dry-run non scrive
+  il lock. Se il probe non è possibile (--no-probe, rete assente) l'azione è
+  marcata con "?" e "da verificare".
+
+COSA CONSIDERA "LATEST"
+  · Solo stabili: le prerelease (2.13.0-rc.1, 3.0.0-alpha.3) sono escluse di
+    proposito. Esempio: tauri-plugin-fs resta 2.7.1, non 3.0.0-alpha.3.
+  · Le versioni yanked sono escluse.
+  · MSRV: se la latest dichiara un rust-version più nuovo del tuo rustc, la riga
+    diventa `alza rustc` invece di suggerire un aggiornamento impossibile.
+  · Una versione già nel lock più alta della latest stabile (tipico con le
+    prerelease) non viene mai proposta come downgrade.
+
+TIPO DI SALTO (regole di compatibilità di cargo)
+  patch      1.2.3 -> 1.2.4     il caret resta valido
+  minor      1.2.3 -> 1.3.0     il caret resta valido
+  major!     1.2.3 -> 2.0.0     rottura
+  0.x!       0.11.2 -> 0.12.1   per 0.x il minor è breaking
+  0.0.x!     0.0.3 -> 0.0.4     per 0.0.x anche il patch è breaking
+  =          già all'ultima
+
+AZIONI NELLA TABELLA
+  cargo update -p X   il requisito lo permette già: cambia solo il lock
+  scrivi "x.y"        va cambiato il requisito a mano (il tool non lo fa)
+  bloccato ↓          il grafo non lo permette: la catena di cargo è sotto
+  pin                 requisito "=x.y.z": è una tua scelta, non la tocco
+  alza rustc          serve una toolchain più nuova
+  ?                   non ho potuto decidere (vedi --debug)
+
+OPERATORI: COSA PERMETTE DAVVERO UN REQUISITO
+  "2.13"     = ^2.13  ->  >=2.13.0, <3.0.0    un `cargo update` può portarlo a 2.14
+  "~2.13"    = ~2.13  ->  >=2.13.0, <2.14.0   si ferma al minor: niente 2.14
+  "=2.13.0"  = esatto ->  solo quella versione
+  Per le crate 0.x il caret si comporta già come il tilde: "0.22" non sale a 0.23.
+  Quindi il caret "largo" è un problema solo da 1.0 in su.
+  Default: da 1.0 in su suggerisce "~x.y" (ferma il minor); per le 0.x suggerisce
+  "x.y" nudo, che il minor lo ferma già — la tilde lì sarebbe solo rumore.
+  --caret forza "x.y" ovunque, --exact "=x.y.z" (vince su tutto).
+
+I PIN
+  Un requisito che inizia con "=" è un pin deliberato: cargo up lo segnala come
+  `pin` e non propone nulla. Se il pin è indietro, la decisione è tua.
+
+COSA NON FA
+  · Non scrive niente nel progetto: né Cargo.toml, né Cargo.lock, né altro.
+    L'unica scrittura è la cache in ~/.cache/cargo-up/.
+  · Non guarda npm/package.json: qui si parla solo di crate.
+  · Non alza pin, non riscrive requisiti, non tocca [patch] o [replace].
+  · Il suggerimento ferma il minor: "~x.y" da 1.0 in su, "x.y" per le 0.x (dove il
+    caret lo ferma già). Un pin "=" resta "=x.y.z" e non viene proposto.
+  · Non è un `cargo update`: il lock non lo aggiorna lui.
+
+CACHE E RETE
+  ~/.cache/cargo-up/index.json (rispetta XDG_CACHE_HOME), TTL 6h.
+  --refresh la ignora; --offline usa solo quella e dice se un crate non c'è.
+  Se l'indice non risponde, usa la cache stantia e ne dichiara l'età in testata.
+  Solo HTTPS verso index.crates.io: nessun altro host, nessuna telemetria.
+
+DEBUG E DIAGNOSI
+  --debug stampa ogni comando cargo con cwd ed exit code, e il raw del probe.
+  Errori tipici:
+    "qui non c'è nessun progetto Rust"  -> lancia dentro la dir con Cargo.toml
+    "cargo metadata è fallito"          -> manifest o lock invalidi: `cargo check`
+    "offline e non in cache"            -> togli --offline, o --refresh con rete
+
+EXIT CODE
+  0  report prodotto
+  1  nessun crate corrisponde al filtro
+  2  errore (cargo assente, manifest rotto, nessun progetto Rust)
+"""
+
+
+def main(argv: list[str]) -> int:
+    if argv and argv[0] in ("up", "cargo-up"):
+        argv = argv[1:]  # cargo a volte passa il nome del sottocomando
+
+    parser = argparse.ArgumentParser(
+        prog="cargo up",
+        description=(
+            "Report read-only: quali dipendenze dirette sono indietro, a che versione "
+            "possono salire e cosa scrivere per farlo. Non modifica nulla."
+        ),
+        epilog=(
+            "esempi:\n"
+            "  cargo up                  tabella + istruzioni per ogni crate indietro\n"
+            "  cargo up tauri            solo i crate che contengono 'tauri'\n"
+            "  cargo up --no-probe       tabella veloce, senza chiedere a cargo se risolve\n"
+            "  cargo up --all            mostra anche le dipendenze gia' aggiornate\n"
+            "  cargo up --refresh        ignora la cache dell'indice\n"
+            "  cargo up --caret          suggerisce X.Y (^X.Y) invece di ~X.Y\n"
+            "  cargo up --exact          suggerisce =X.Y.Z (pin esatto)\n"
+            "  cargo up --docs           come decide, i limiti e le scelte (prerelease,\n"
+            "                            yanked, pin, cache, exit code)\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+    )
+    parser.add_argument("-h", "--help", action="help", help="mostra questo aiuto ed esce")
+    parser.add_argument("filter", nargs="*", help="filtra per nome crate (substring)")
+    parser.add_argument("--all", action="store_true", help="mostra anche le aggiornate")
+    parser.add_argument(
+        "--no-probe", action="store_true", help="non chiedere a cargo se la risoluzione passa"
+    )
+    parser.add_argument("--refresh", action="store_true", help="ignora la cache dell'indice")
+    parser.add_argument("--exact", action="store_true", help="suggerisce =X.Y.Z invece di X.Y")
+    parser.add_argument(
+        "--caret",
+        action="store_true",
+        help='suggerisce "X.Y" (^X.Y) invece di "~X.Y": lascia salire il minor',
+    )
+    parser.add_argument("--offline", action="store_true", help="solo cache, nessuna rete")
+    parser.add_argument("--debug", action="store_true", help="stampa i comandi cargo eseguiti")
+    parser.add_argument(
+        "--docs",
+        action="store_true",
+        help="spiega in dettaglio come decide, i limiti e le scelte (prerelease, yanked, pin, cache)",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"cargo-up {VERSION}", help="mostra la versione ed esce"
+    )
+    args = parser.parse_args(argv)
+
+    if args.docs:
+        print(DOCS, end="")
+        return 0
+
+    meta = load_metadata(args.debug)
+    root = meta.get("workspace_root") or os.getcwd()
+    local, deps = collect(meta)
+
+    if not deps:
+        print("nessuna dipendenza da registry in questo progetto.")
+        return 0
+
+    if args.filter:
+        needles = [needle.lower() for needle in args.filter]
+        deps = {
+            name: entry
+            for name, entry in deps.items()
+            if any(needle in name.lower() for needle in needles)
+        }
+        if not deps:
+            die(f"nessuna dipendenza corrisponde a {args.filter}.", code=1)
+
+    names = sorted(deps)
+    latest, cache_age = latest_versions(names, args.refresh, args.offline)
+
+    rustc = local_rustc()
+    if rustc is None and not args.offline:
+        print(dim("  (rustc non trovato: salto il controllo MSRV)"), file=sys.stderr)
+
+    # ---------------- analisi
+    rows: list[dict] = []
+    for name in names:
+        entry = deps[name]
+        decls = [d for ds in entry["decls"].values() for d in ds]
+        reqs = sorted({d["req"] for d in decls})
+        pinned = all(req.startswith("=") for req in reqs)
+        locked_versions = sorted(entry["locked"], key=ver_tuple, reverse=True)
+        locked = locked_versions[0] if locked_versions else None
+
+        info = latest.get(name, {})
+        row = {
+            "name": name,
+            "req": ", ".join(reqs),
+            "reqs": reqs,
+            "locked": locked,
+            "decls_by_key": entry["decls"],
+            "pinned": pinned,
+            "kind": "?",
+            "latest": None,
+            "action": "?",
+            "note": "",
+            "probe": None,
+            "breaking": False,
+            "behind": False,
+            "msrv": None,
+        }
+        rows.append(row)
+
+        if "latest" not in info:
+            row["note"] = info.get("error", "sconosciuto")
+            continue
+
+        row["latest"] = info["latest"]
+        if locked is None:
+            row["action"] = "?"
+            row["note"] = "versione risolta non trovata nel lock"
+            continue
+
+        row["kind"] = bump_kind(locked, row["latest"])
+        row["breaking"] = is_breaking(row["kind"])
+        row["behind"] = ver_tuple(row["latest"]) > ver_tuple(locked)
+
+        latest_rust = info.get("rust_version")
+        if row["behind"] and latest_rust and rustc:
+            need = ver_tuple(latest_rust)
+            if need > rustc:
+                row["msrv"] = f"richiede rustc {latest_rust}, tu hai {'.'.join(map(str, rustc))}"
+
+    # ---------------- probe
+    to_probe = [
+        row
+        for row in rows
+        if row["behind"] and not row["pinned"] and not row["msrv"] and not args.no_probe
+    ]
+    if to_probe:
+        progress = sys.stderr.isatty() and not args.debug
+        for index, row in enumerate(to_probe, 1):
+            if progress:
+                sys.stderr.write(dim(f"  chiedo a cargo {index}/{len(to_probe)} {row['name']}…\r"))
+                sys.stderr.flush()
+            result = probe(
+                row["name"], row["locked"], row["latest"], root, args.debug, args.offline
+            )
+            row["probe"] = result
+            if result["verdict"] == "lock":
+                row["action"] = "cargo update"
+            elif result["verdict"] == "manifest":
+                row["action"] = "scrivi"
+            elif result["verdict"] == "graph":
+                row["action"] = "bloccato"
+            else:
+                row["action"] = "?"
+        if progress:
+            sys.stderr.write(" " * 60 + "\r")
+            sys.stderr.flush()
+
+    for row in rows:
+        if row["action"] != "?":
+            continue
+        if not row["behind"] and row["latest"]:
+            row["action"] = "ok"
+        elif row["pinned"]:
+            row["action"] = "pin"
+        elif row["msrv"]:
+            row["action"] = "rustc"
+        elif args.no_probe and row["behind"]:
+            # senza probe: ipotesi dall'operatore scritto, marcata come tale
+            row["action"] = (
+                "cargo update?"
+                if operator_allows(row["locked"], row["latest"], row["reqs"])
+                else "scrivi?"
+            )
+            row["note"] = "da verificare"
+
+    # ---------------- grafo per i suggerimenti incrociati
+    packages = {pkg["id"]: pkg for pkg in meta["packages"]}
+    nodes = {node["id"]: node for node in (meta.get("resolve") or {}).get("nodes", [])}
+    children = {
+        node_id: [edge["pkg"] for edge in node.get("deps", [])]
+        for node_id, node in nodes.items()
+    }
+    local_edges: dict[str, set[str]] = {}
+    for pkg in local:
+        for edge in nodes.get(pkg["id"], {}).get("deps", []):
+            target = packages.get(edge["pkg"])
+            if target:
+                local_edges.setdefault(target["name"], set()).update(
+                    reachable(edge["pkg"], children)
+                )
+
+    def also_behind(conflict: str, exclude: str) -> list[str]:
+        out = []
+        for row in rows:
+            if row["name"] in (exclude, conflict) or not row["behind"] or not row["latest"]:
+                continue
+            touched = local_edges.get(row["name"], set())
+            if any(packages[pid]["name"] == conflict for pid in touched if pid in packages):
+                out.append(f"{row['name']} {row['locked']} → {row['latest']}")
+        return out
+
+    # ---------------- stampa
+    behind = [row for row in rows if row["behind"]]
+    shown = rows if args.all else [row for row in rows if row["behind"] or row["action"] in ("pin", "rustc", "?")]
+    relative_root = os.path.relpath(root, os.getcwd())
+    if relative_root == ".":
+        relative_root = root
+    elif relative_root.startswith(".."):
+        relative_root = root
+
+    manifests = ", ".join(
+        os.path.relpath(pkg["manifest_path"], root) for pkg in local
+    )
+    header = (
+        f"{bold(str(relative_root))}  ·  {len(local)} manifest ({manifests})  ·  "
+        f"{len(deps)} dirette  ·  indice {human_age(cache_age)}"
+    )
+    print(header)
+    print()
+
+    pin_violations = [row for row in rows if row["pinned"] and row["behind"]]
+    if pin_violations:
+        for row in pin_violations:
+            print(
+                yellow("⛔ pin: ")
+                + f"{row['name']} {row['req']} (lock {row['locked']}) — "
+                + f"latest {row['latest']}, ma il manifest lo tiene fermo di proposito"
+            )
+        print()
+
+    if not shown:
+        print(green(f"tutte aggiornate: {len(deps)} dipendenze dirette, nessuna indietro."))
+        return 0
+
+    widths = {
+        "name": max([len("crate")] + [len(row["name"]) for row in shown]),
+        "req": max([len("req")] + [len(row["req"]) for row in shown]),
+        "locked": max([len("lock")] + [len(row["locked"] or "?") for row in shown]),
+        "latest": max([len("latest")] + [len(row["latest"] or "?") for row in shown]),
+        "kind": max([len("tipo")] + [len(row["kind"]) for row in shown]),
+    }
+    print(
+        dim(
+            f"{'crate':<{widths['name']}}  {'req':<{widths['req']}}  "
+            f"{'lock':<{widths['locked']}}  {'latest':<{widths['latest']}}  "
+            f"{'tipo':<{widths['kind']}}  azione"
+        )
+    )
+    print(dim("─" * (sum(widths.values()) + 2 * 5 + 12)))
+
+    for row in shown:
+        if row["breaking"]:
+            kind = yellow(row["kind"])
+        elif row["behind"]:
+            kind = cyan(row["kind"])
+        else:
+            kind = dim(row["kind"])
+
+        suggested = suggestion(row["latest"], args.exact, args.caret, row["reqs"]) if row["latest"] else "?"
+
+        if row["action"] == "cargo update":
+            action = green(f"cargo update -p {row['name']}")
+        elif row["action"] == "cargo update?":
+            action = yellow(f"cargo update -p {row['name']}?")
+        elif row["action"] == "scrivi":
+            action = green(f'scrivi "{suggested}"')
+        elif row["action"] == "scrivi?":
+            action = yellow(f'scrivi "{suggested}"?')
+        elif row["action"] == "bloccato":
+            action = red("bloccato ↓")
+        elif row["action"] == "pin":
+            action = yellow("pin")
+        elif row["action"] == "rustc":
+            action = yellow("alza rustc")
+        elif row["action"] == "ok":
+            action = dim("ok")
+        else:
+            action = red("?")
+
+        print(
+            f"{row['name']:<{widths['name']}}  {row['req']:<{widths['req']}}  "
+            f"{row['locked'] or '?':<{widths['locked']}}  "
+            f"{row['latest'] or '?':<{widths['latest']}}  "
+            f"{row['kind']:<{widths['kind']}}  {action}"
+            + (f"   {dim(row['note'])}" if row["note"] else "")
+        )
+
+    detail_rows = [
+        row
+        for row in shown
+        if row["behind"]
+        and row["latest"]
+        and row["action"] in ("scrivi", "scrivi?", "bloccato", "pin", "rustc", "?")
+    ]
+
+    blocked: dict[str, list[str]] = {}
+    for row in shown:
+        if row["action"] == "bloccato" and row["probe"]:
+            conflict = conflict_package(row["probe"]["raw"])
+            if conflict:
+                blocked.setdefault(conflict, []).append(row["name"])
+    for conflict, names in sorted(blocked.items()):
+        if len(names) < 2:
+            continue
+        print()
+        print(
+            red("⛔ ")
+            + f"{len(names)} crate fermi sullo stesso conflitto {bold(conflict)}: "
+            + ", ".join(sorted(names))
+        )
+        print(
+            dim(
+                "   è un ciclo: vanno alzati insieme, uno alla volta cargo non lo risolve."
+            )
+        )
+
+    if detail_rows:
+        print()
+        print(bold("istruzioni"))
+
+    manifest_rows = [r for r in detail_rows if r["action"] in ("scrivi", "scrivi?")]
+    explain_rows = [r for r in detail_rows if r["action"] in ("bloccato", "pin", "rustc", "?")]
+
+    if manifest_rows:
+        print()
+        print(bold("  da scrivere a mano"))
+        name_width = max(len(r["name"]) for r in manifest_rows)
+        ver_width = max(len(f"{r['locked']} → {r['latest']}") for r in manifest_rows)
+        kind_width = max(len(r["kind"]) for r in manifest_rows)
+        for row in manifest_rows:
+            suggested = suggestion(row["latest"], args.exact, args.caret, row["reqs"])
+            locations: list[str] = []
+            seen: set[str] = set()
+            for key, decls in row["decls_by_key"].items():
+                for decl in decls:
+                    path = os.path.relpath(decl["manifest"], root)
+                    line = pick_line(decl["manifest"], key, decl)
+                    where = f"{path}:{line}" if line else f"{path}?"
+                    if where in seen:
+                        continue
+                    seen.add(where)
+                    locations.append(where)
+            movement = f"{row['locked']} → {row['latest']}"
+            print(
+                f"  {row['name']:<{name_width}}  {movement:<{ver_width}}  "
+                + dim(f"{row['kind']:<{kind_width}}")
+                + f'  scrivi "{suggested}" in  {", ".join(locations)}'
+            )
+
+    for row in explain_rows:
+        suggested = suggestion(row["latest"], args.exact, args.caret, row["reqs"])
+        print()
+        print(
+            f"  {bold(row['name'])}  {row['locked']} → {bold(row['latest'])}  "
+            + dim(f"({row['kind']})")
+        )
+
+        if row["action"] == "pin":
+            print(f"    il manifest ha un pin esplicito ({row['req']}): lo alzi solo tu, a mano.")
+            continue
+
+        if row["action"] == "rustc":
+            print(f"    ⛔ {row['msrv']}")
+            print("    → aggiorna la toolchain (`rustup update`) e rilancia.")
+            continue
+
+        if row["action"] in ("scrivi", "scrivi?", "bloccato", "?"):
+            print(f'    scrivi version = "{suggested}" in:')
+            printed: set[tuple[str, str]] = set()
+            for key, decls in row["decls_by_key"].items():
+                for decl in decls:
+                    path = os.path.relpath(decl["manifest"], root)
+                    line = pick_line(decl["manifest"], key, decl)
+                    where = f"{path}:{line}" if line else f"{path} (riga non trovata)"
+                    tags = [decl["kind"]]
+                    if decl["optional"]:
+                        tags.append("optional")
+                    if decl["target"]:
+                        tags.append(target_label(decl["target"]))
+                    signature = (where, ",".join(tags))
+                    if signature in printed:
+                        continue
+                    printed.add(signature)
+                    print(f"      {where:<46} {dim(','.join(tags))}")
+
+        if row["action"] == "bloccato" and row["probe"]:
+            print(red("    ⛔ cargo non riesce a risolvere, parole sue:"))
+            for line in summarize(row["probe"]["raw"]):
+                print(f"      {dim(line)}")
+            conflict = conflict_package(row["probe"]["raw"])
+            if conflict:
+                others = also_behind(conflict, row["name"])
+                if others:
+                    print(
+                        cyan(f"    altri diretti indietro che toccano {conflict}: ")
+                        + ", ".join(others)
+                    )
+            print(dim("    (di solito serve alzare anche quei crate: fallo, poi rilancia cargo up)"))
+
+        if row["action"] == "?" and row["probe"]:
+            print(red("    ⛔ non ho potuto decidere:"))
+            for line in summarize(row["probe"]["raw"]):
+                print(f"      {dim(line)}")
+
+    actionable = [
+        row
+        for row in behind
+        if row["action"]
+        in ("scrivi", "scrivi?", "bloccato", "cargo update", "cargo update?", "?")
+    ]
+    if actionable:
+        print()
+        print(bold("procedi così"))
+        print("  1. applica a mano le righe qui sopra (il tool non scrive niente)")
+        where = os.path.relpath(root, os.getcwd())
+        step = "cargo update" if where == "." else f"cd {where} && cargo update"
+        print(f"  2. {step}")
+        print("  3. rilancia `cargo up`: quello che resta bloccato te lo dice ancora")
+        print()
+        print(
+            dim(
+                f"{len(actionable)}/{len(rows)} dirette indietro. "
+                "Le righe 'pin' sono scelte tue, non le tocco."
+            )
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print()
+        raise SystemExit(130)
